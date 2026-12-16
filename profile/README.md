@@ -16,32 +16,32 @@ We're the Morels, a family in Woodinville, WA, and at heart we're an art company
 
 ## What we make
 
-### ☕ Morelitea
+### ☕ Beyonders Cafe
 
-[**Morelitea**](https://morelitea.com/) is our tea: hand-blended loose-leaf teas inspired by the Isles of Mycorzha. Each month the **Beyonders Club** introduces a new character with a tea blended just for them, plus an original fairy tale and collectible art.
+[**Beyonders Cafe**](https://cafe.beyonders.studio/) is our tea: hand-blended loose-leaf teas inspired by the Isles of Mycorzha. Each month the [**Beyonders Club**](https://beyonders.studio/club) introduces a new character with a tea blended just for them, plus an original fairy tale and collectible art.
 
 ### 🗺️ Mycorzha Map
 
-[**Mycorzha Map**](https://github.com/Morelitea/Mycorzha-Map) is an interactive atlas and creature compendium for the fungal realms of Mycorzha. It runs in the browser or as a desktop app.
+[**Mycorzha Map**](https://github.com/beyonders-studio/Mycorzha-Map) is an interactive atlas and creature compendium for the fungal realms of Mycorzha. It runs in the browser or as a desktop app.
 
 ## How we work: Initiative
 
-[**Initiative**](https://github.com/Morelitea/initiative) is how we run Beyonders Studio. It's a self-hosted shared workspace where tasks, documents, calendars, dashboards and more live in one place, and everyone edits them together, live. We built it for ourselves and made it open source, so any team or community can run it too.
+[**Initiative**](https://github.com/beyonders-studio/initiative) is how we run Beyonders Studio. It's a self-hosted shared workspace where tasks, documents, calendars, dashboards and more live in one place, and everyone edits them together, live. We built it for ourselves and made it open source, so any team or community can run it too.
 
-- 📖 **Docs:** [morelitea.github.io/initiative](https://morelitea.github.io/initiative/)
-- 🐳 **Run it:** `docker pull morelitea/initiative`
+- 📖 **Docs:** [beyonders-studio.github.io/initiative](https://beyonders-studio.github.io/initiative/)
+- 🐳 **Run it:** `docker pull ghcr.io/beyonders-studio/initiative`
 
-**Building apps for Initiative?**
+**Building plug-ins for Initiative?**
 
-- [**initiative-app-kit**](https://github.com/Morelitea/initiative-app-kit): the protocol side of writing an app (request signing, context-token verification, manifest validation).
-- [**initiative-developer**](https://github.com/Morelitea/initiative-developer): where Initiative's apps are built and published, including the signed catalogue.
+- [**initiative-plugin-sdk**](https://github.com/beyonders-studio/initiative-plugin-sdk): the protocol side of writing a plug-in (request signing, context-token verification, manifest validation).
+- [**initiative-developer**](https://github.com/beyonders-studio/initiative-developer): where Initiative's plug-ins are built and published, including the signed catalogue.
 
 ### From the archive
 
-- [**PathKit**](https://github.com/Morelitea/PathKit): an all-in-one GM screen for Pathfinder 2e. It isn't maintained anymore.
+- [**PathKit**](https://github.com/beyonders-studio/PathKit): an all-in-one GM screen for Pathfinder 2e. It isn't maintained anymore.
 
 ## Say hello
 
-- **Tea, wholesale or anything else:** [morelitea.com](https://morelitea.com/) or admin@morelitea.com
-- **Found a bug or have an idea for Initiative?** [Open an issue](https://github.com/Morelitea/initiative/issues).
-- **Follow along:** @morelitea on Instagram, TikTok, Facebook and Pinterest
+- **Tea, wholesale or anything else:** [beyonders.studio](https://beyonders.studio/) or hello@beyonders.studio
+- **Found a bug or have an idea for Initiative?** [Open an issue](https://github.com/beyonders-studio/initiative/issues).
+- **Follow along:** @beyonders.studio on [Instagram](https://www.instagram.com/beyonders.studio/) and [TikTok](https://www.tiktok.com/@beyonders.studio)
