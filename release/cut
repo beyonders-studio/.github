@@ -134,3 +134,9 @@ if ! url=$(gh pr create --base "$target" --head "$branch" --title "Release $tag"
     die "The pull request did not open, so $branch is deleted from origin."
 fi
 echo "$url"
+# A same-branch release merges as a merge commit, so its tag names the commit
+# the release reviewed (release/tag), and auto-merge is what picks that
+# method: once it is approved and its checks pass, it merges and is released.
+if [[ "$SAME_BRANCH" == true ]] && ! gh pr merge "$url" --auto --merge; then
+    warn "Auto-merge did not turn on for $url (Settings → General → Allow auto-merge). Merge it with a merge commit."
+fi

@@ -46,7 +46,7 @@ field() {
 import json, sys
 prs = json.load(open(sys.argv[1]))
 pr = next(p for p in prs if p["headRefName"] == sys.argv[2])
-value = pr[sys.argv[3]]
+value = pr.get(sys.argv[3], "")
 print(" ".join(value) if isinstance(value, list) else value)
 ' "$FAKE_GH/prs.json" "$1" "$2"
 }
@@ -155,6 +155,7 @@ expect "and hands it force-native" test "$(git show origin/release/v0.2.0:native
 expect "it names [Unreleased] for the release" grep -q -F -- "- Fix A." <(changelog_at origin/release/v0.2.0 | section_of 0.2.0)
 expect "its pull request goes into main" test "$(field release/v0.2.0 baseRefName)" = main
 expect "its pull request carries the release label" test "$(field release/v0.2.0 labels)" = release
+expect "and waits to be merged by hand" test -z "$(field release/v0.2.0 autoMerge)"
 expect "its pull request lists the release" grep -q -F -- "- Fix A." <(field release/v0.2.0 body)
 refuses "a second cut beside an open release is refused" "is still open" "$tools/cut" patch
 
@@ -225,6 +226,7 @@ expect "the package's cut pushes release/web-v1.0.1" git show-ref --quiet --veri
 expect "it moves package.json, and only its version" \
     test "$(git show origin/release/web-v1.0.1:apps/web/package.json)" = "$(printf '{\n  "name": "web",\n  "version": "1.0.1"\n}')"
 expect "its pull request goes into main" test "$(field release/web-v1.0.1 baseRefName)" = main
+expect "and merges itself, as a merge commit, once approved" test "$(field release/web-v1.0.1 autoMerge)" = MERGE
 
 land fix-e e.txt "- Fix E." main apps/web/CHANGELOG.md >/dev/null
 release=$(merged release/web-v1.0.1 main "Release web-v1.0.1")
