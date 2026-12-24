@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Tags a release once its pull request merges, through the API, so it needs
+# no checkout.
+#
+# Usage: tag find|push
+#
+#   find  on every push to the branch releases merge into, with a token that
+#         reads pull requests: whether the push merged a release. Writes the
+#         release's tag, head and number to GITHUB_OUTPUT when it did.
+#         PUSHED_SHA, PUSHED_BRANCH
+#   push  as the release app: tags the release, deletes its branch, and in a
+#         two-branch repository opens the pull request merging main back.
+#         TAG, HEAD_SHA, NUMBER, PUSHED_SHA
+#
+# Both read DEFAULT_BRANCH, SAME_BRANCH and GH_REPO (owner/repo).
+set -euo pipefail
+tools=$(cd "$(dirname "$0")" && pwd)
+. "$tools/lib.sh"
+
+: "${DEFAULT_BRANCH:?}" "${SAME_BRANCH:?}" "${GH_REPO:?}" "${PUSHED_SHA:?}"
+if [[ "$SAME_BRANCH" == true ]]; then target="$DEFAULT_BRANCH"; else target=main; fi
+api="repos/$GH_REPO"
+
+find_release() {
+    if [[ "${PUSHED_BRANCH:?}" != "$target" ]]; then
+        echo "Releases merge into $target, not $PUSHED_BRANCH."
+        return
+    fi
+    local found branch head number tag
+    # Only the push that merged the release: a release branch from this
+    # repository (only the release app creates one) into the target.
+    found=$(gh api "$api/commits/$PUSHED_SHA/pulls" | TARGET="$target" PUSHED="$PUSHED_SHA" python3 -c '
+import json, os, sys
+for pr in json.load(sys.stdin):
+    if (
+        pr["merged_at"]
+        and pr["merge_commit_sha"] == os.environ["PUSHED"]
+        and pr["base"]["ref"] == os.environ["TARGET"]
+        and pr["head"]["ref"].startswith("release/")
+        and (pr["head"]["repo"] or {}).get("full_name") == pr["base"]["repo"]["full_name"]
+    ):
+        print(pr["head"]["ref"], pr["head"]["sha"], pr["number"])
+        break
+')
+    if [[ -z "$found" ]]; then
+        echo "This push merged no release."
+        return
+    fi
+    read -r branch head number <<<"$found"
+    tag="${branch#release/}"
+    version_of_tag "$tag" >/dev/null || die "$branch (#$number) does not name a release."
+    echo "#$number merged $branch."
+    {
+        echo "tag=$tag"
+        echo "head=$head"
+        echo "number=$number"
+    } >>"${GITHUB_OUTPUT:?}"
+}
+
+# The commit a tag names, or nothing when there is no such tag.
+tagged_commit() {
+    local ref
+    ref=$(gh api "$api/git/ref/tags/$1" 2>/dev/null) || return 0
+    python3 -c '
+import json, subprocess, sys
+obj = json.loads(sys.argv[1])["object"]
+if obj["type"] == "tag":
+    obj = json.loads(subprocess.run(["gh", "api", sys.argv[2] + "/git/tags/" + obj["sha"]], capture_output=True, text=True, check=True).stdout)["object"]
+print(obj["sha"])
+' "$ref" "$api"
+}
+
+push_tag() {
+    : "${TAG:?}" "${HEAD_SHA:?}" "${NUMBER:?}"
+    version_of_tag "$TAG" >/dev/null || die "'$TAG' does not name a release."
+    local commit="$PUSHED_SHA" status existing
+    if [[ "$SAME_BRANCH" == true ]]; then
+        # The release branch's last commit holds what was reviewed and checked;
+        # the merge also brings whatever reached the branch since the cut.
+        status=$(gh api "$api/compare/$HEAD_SHA...$PUSHED_SHA" --jq .status)
+        if [[ "$status" == ahead || "$status" == identical ]]; then
+            commit="$HEAD_SHA"
+        else
+            warn "#$NUMBER was not merged with a merge commit, so $TAG names ${PUSHED_SHA:0:7}, which may hold more than the release."
+        fi
+    fi
+    # In a two-branch repository the merge commit on main is the release, and
+    # what its first parent was tagged says what the release changed since.
+
+    existing=$(tagged_commit "$TAG")
+    if [[ -n "$existing" ]]; then
+        [[ "$existing" == "$commit" ]] || die "$TAG already names $existing, not $commit."
+        echo "$TAG already names $commit."
+    else
+        local object
+        object=$(gh api -X POST "$api/git/tags" -f tag="$TAG" -f message="Release $TAG" \
+            -f object="$commit" -f type=commit --jq .sha)
+        gh api --silent -X POST "$api/git/refs" -f ref="refs/tags/$TAG" -f sha="$object"
+        echo "Tagged $commit $TAG."
+    fi
+
+    if gh api --silent "$api/git/ref/heads/release/$TAG" 2>/dev/null; then
+        gh api --silent -X DELETE "$api/git/refs/heads/release/$TAG"
+        echo "Deleted release/$TAG."
+    fi
+
+    [[ "$SAME_BRANCH" == false ]] || return 0
+    if [[ $(gh api "$api/compare/$DEFAULT_BRANCH...main" --jq .ahead_by) == 0 ]]; then
+        echo "$DEFAULT_BRANCH already holds main."
+        return
+    fi
+    existing=$(gh pr list --head main --base "$DEFAULT_BRANCH" --state open --json url --jq '.[0].url // empty')
+    if [[ -n "$existing" ]]; then
+        echo "main is already merging back into $DEFAULT_BRANCH: $existing"
+        return
+    fi
+    local labels=()
+    if has_label sync; then labels=(--label sync); fi
+    # Through a pull request, so the default branch's review rule still applies.
+    gh pr create --base "$DEFAULT_BRANCH" --head main --title "Merge main back into $DEFAULT_BRANCH after $TAG" \
+        "${labels[@]}" --body "Brings $TAG's release commit, and anything backported into it, back into \`$DEFAULT_BRANCH\`."
+}
+
+case "${1:-}" in
+    find) find_release ;;
+    push) push_tag ;;
+    *) die "Usage: tag find|push" ;;
+esac

@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Runs cut, backport and tag against a bare repository standing in for
+# GitHub, with bin/gh standing in for gh, through a release in each kind of
+# repository: one releasing into main, one releasing back into its default
+# branch. Run: release/test/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+tools=$(cd "$here/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+export GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.name Test
+git config --global user.email test@example.com
+git config --global init.defaultBranch dev
+git config --global advice.detachedHead false
+export FAKE_GH="$work/gh" FAKE_ORIGIN="$work/origin.git" GH_REPO=o/r GITHUB_REPOSITORY=o/r
+export PATH="$here/bin:$PATH"
+mkdir "$FAKE_GH"
+echo '["release", "sync"]' >"$FAKE_GH/labels.json"
+clone="$work/clone"
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+expect() {
+    local what="$1"
+    shift
+    "$@" || fail "$what"
+    echo "ok: $what"
+}
+
+# Runs a command that must fail, and checks what it said.
+refuses() {
+    local what="$1" said="$2"
+    shift 2
+    if "$@" >"$work/said" 2>&1; then fail "$what: it went ahead"; fi
+    grep -q -F -- "$said" "$work/said" || fail "$what: it said $(cat "$work/said")"
+    echo "ok: $what"
+}
+
+field() {
+    python3 -c '
+import json, sys
+prs = json.load(open(sys.argv[1]))
+pr = next(p for p in prs if p["headRefName"] == sys.argv[2])
+value = pr[sys.argv[3]]
+print(" ".join(value) if isinstance(value, list) else value)
+' "$FAKE_GH/prs.json" "$1" "$2"
+}
+
+# A pull request GitHub merged with a merge commit.
+merged() {
+    local head="$1" base="$2" title="$3"
+    git -C "$clone" switch --quiet "$base"
+    git -C "$clone" reset --quiet --hard "origin/$base"
+    git -C "$clone" merge --quiet --no-ff "origin/$head" -m "Merge $head"
+    git -C "$clone" push --quiet origin "$base"
+    HEAD_SHA=$(git -C "$clone" rev-parse "origin/$head") MERGE=$(git -C "$clone" rev-parse HEAD) \
+        HEAD_REF="$head" BASE="$base" TITLE="$title" python3 - "$FAKE_GH/prs.json" <<'PY'
+import json, os, sys
+prs = json.load(open(sys.argv[1]))
+pr = next((p for p in prs if p["headRefName"] == os.environ["HEAD_REF"] and p["state"] == "OPEN"), None)
+if pr is None:
+    pr = {"number": max([p["number"] for p in prs], default=0) + 1, "headRefName": os.environ["HEAD_REF"],
+          "baseRefName": os.environ["BASE"], "title": os.environ["TITLE"]}
+    prs.append(pr)
+pr.update(state="MERGED", mergeCommit=os.environ["MERGE"], headSha=os.environ["HEAD_SHA"])
+json.dump(prs, open(sys.argv[1], "w"), indent=1)
+print(pr["number"])
+PY
+}
+
+# A fix: its file and its changelog entry, merged into the default branch.
+# Prints the pull request's number.
+land() {
+    local branch="$1" file="$2" entry="$3" base="$4" changelog="${5:-CHANGELOG.md}"
+    git -C "$clone" switch --quiet -c "$branch" "origin/$base"
+    echo "$branch" >"$clone/$file"
+    (cd "$clone" && python3 - "$tools" "$changelog" "$entry" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("changelog", sys.argv[1] + "/changelog.py")
+changelog = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(changelog)
+lines = changelog.read(sys.argv[2])
+changelog.insert(lines, "unreleased", "Fixed", [[sys.argv[3]]])
+changelog.write(sys.argv[2], lines)
+PY
+)
+    git -C "$clone" add -A
+    git -C "$clone" commit --quiet -m "$branch"
+    git -C "$clone" push --quiet origin "$branch"
+    merged "$branch" "$base" "$branch"
+}
+
+new_repository() {
+    local default="$1"
+    rm -rf "$FAKE_ORIGIN" "$clone" "$FAKE_GH/tags.json"
+    echo '[]' >"$FAKE_GH/prs.json"
+    git init --quiet --bare -b "$default" "$FAKE_ORIGIN"
+    git clone --quiet "$FAKE_ORIGIN" "$clone" 2>/dev/null
+    git -C "$clone" symbolic-ref HEAD "refs/heads/$default"
+}
+
+changelog_at() {
+    git -C "$clone" show "$1:${2:-CHANGELOG.md}"
+}
+
+# The entries under one release's section of a changelog on stdin.
+section_of() {
+    python3 -c '
+import sys
+lines = sys.stdin.read().splitlines()
+start = next(i for i, l in enumerate(lines) if l.startswith("## [" + sys.argv[1] + "]"))
+end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+print("\n".join(lines[start + 1:end]))
+' "$1"
+}
+
+echo "== A repository releasing into main"
+new_repository dev
+cd "$clone"
+echo 0.1.0 >VERSION
+printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- The start.\n' >CHANGELOG.md
+mkdir -p scripts/release
+# shellcheck disable=SC2016 # prepare's own variables
+printf '#!/usr/bin/env bash\necho "$RELEASE_VERSION $RELEASE_FORCE_NATIVE" >prepared.txt\n' >scripts/release/prepare
+chmod +x scripts/release/prepare
+git add -A
+git commit --quiet -m start
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push --quiet origin dev dev:main
+git push --quiet origin v0.1.0
+export DEFAULT_BRANCH=dev SAME_BRANCH=false
+
+refuses "a cut with nothing under [Unreleased] is refused" "no entry under [Unreleased]" "$tools/cut" minor
+fix_a=$(land fix-a a.txt "- Fix A." dev)
+
+DRY_RUN=true "$tools/cut" major >/dev/null
+expect "a dry run pushes nothing" test -z "$(git ls-remote --heads origin release/v1.0.0)"
+expect "a dry run leaves the checkout where it was" test "$(git rev-parse --abbrev-ref HEAD)" = dev
+
+FORCE_NATIVE=true "$tools/cut" minor >/dev/null
+git fetch --quiet origin
+expect "the cut pushes release/v0.2.0" git show-ref --quiet --verify refs/remotes/origin/release/v0.2.0
+expect "it moves VERSION" test "$(git show origin/release/v0.2.0:VERSION)" = 0.2.0
+expect "it runs prepare" test "$(git show origin/release/v0.2.0:prepared.txt)" = "0.2.0 true"
+expect "it names [Unreleased] for the release" grep -q -F -- "- Fix A." <(changelog_at origin/release/v0.2.0 | section_of 0.2.0)
+expect "its pull request goes into main" test "$(field release/v0.2.0 baseRefName)" = main
+expect "its pull request carries the release label" test "$(field release/v0.2.0 labels)" = release
+expect "its pull request lists the release" grep -q -F -- "- Fix A." <(field release/v0.2.0 body)
+refuses "a second cut beside an open release is refused" "is still open" "$tools/cut" patch
+
+land fix-b b.txt "- Fix B." dev >/dev/null
+fix_c=$(land fix-c c.txt "- Fix C." dev)
+refuses "a backport of an unmerged pull request is refused" "is OPEN" \
+    env INTO=release/v0.2.0 PULL_REQUESTS="$(field release/v0.2.0 number)" "$tools/backport"
+refuses "a backport into a release that is not open is refused" "has no open pull request" \
+    env INTO=release/v0.1.9 PULL_REQUESTS="$fix_c" "$tools/backport"
+INTO=release/v0.2.0 PULL_REQUESTS="#$fix_c, $fix_a" "$tools/backport" >"$work/said"
+git fetch --quiet origin
+backport="backport/v0.2.0-$(git rev-parse --short "$(git rev-parse origin/dev)")"
+expect "the backport pushes $backport" git show-ref --quiet --verify "refs/remotes/origin/$backport"
+expect "it keeps the release's changelog when it conflicts" grep -q "kept release/v0.2.0's CHANGELOG.md" "$work/said"
+expect "it carries the fix" git cat-file -e "origin/$backport:c.txt"
+expect "and nothing merged beside it" test -z "$(git ls-tree --name-only "origin/$backport" b.txt)"
+expect "it skips what the release has" grep -q "#$fix_a is already in release/v0.2.0" "$work/said"
+expect "the fix's entry joins the release's notes" grep -q -F -- "- Fix C." <(changelog_at "origin/$backport" | section_of 0.2.0)
+expect "and not another fix's" test -z "$(changelog_at "origin/$backport" | grep -F -- "- Fix B.")"
+expect "[Unreleased] stays empty" test -z "$(changelog_at "origin/$backport" | section_of Unreleased | tr -d '[:space:]')"
+expect "its pull request goes into the release" test "$(field "$backport" baseRefName)" = release/v0.2.0
+
+merged "$backport" release/v0.2.0 "Backport to v0.2.0" >/dev/null
+release=$(merged release/v0.2.0 main "Release v0.2.0")
+pushed=$(git rev-parse origin/main)
+: >"$work/output"
+PUSHED_SHA=$(git rev-parse origin/dev) PUSHED_BRANCH=dev GITHUB_OUTPUT="$work/output" "$tools/tag" find >/dev/null
+expect "a push to the default branch tags nothing" test ! -s "$work/output"
+PUSHED_SHA="$pushed" PUSHED_BRANCH=main GITHUB_OUTPUT="$work/output" "$tools/tag" find >/dev/null
+expect "the release's merge is found" grep -q -x "tag=v0.2.0" "$work/output"
+head=$(sed -n 's/^head=//p' "$work/output")
+for _ in first again; do
+    TAG=v0.2.0 HEAD_SHA="$head" NUMBER="$release" PUSHED_SHA="$pushed" "$tools/tag" push >"$work/said"
+done
+git fetch --quiet --prune --tags origin
+expect "the tag names main's merge commit" test "$(git rev-parse 'v0.2.0^{commit}')" = "$pushed"
+expect "the tag is annotated" test "$(git cat-file -t v0.2.0)" = tag
+expect "a second run finds it tagged" grep -q "already names" "$work/said"
+expect "the release branch is deleted" test -z "$(git ls-remote --heads origin release/v0.2.0)"
+expect "main merges back into dev" test "$(field main baseRefName)" = dev
+expect "with the sync label" test "$(field main labels)" = sync
+
+FROM=last-release "$tools/cut" patch >/dev/null
+git fetch --quiet origin
+expect "a patch from the last release is cut from main" test "$(git merge-base origin/main origin/release/v0.2.1)" = "$pushed"
+expect "and holds nothing until a backport" test -z "$(git diff --name-only origin/main origin/release/v0.2.1 -- a.txt b.txt c.txt)"
+expect "its pull request says to backport" grep -q "backport the fixes" <(field release/v0.2.1 body)
+
+echo "== A repository releasing a package back into its default branch"
+new_repository main
+cd "$clone"
+mkdir -p apps/web
+printf '{\n  "name": "web",\n  "version": "1.0.0"\n}\n' >apps/web/package.json
+printf '# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n' >apps/web/CHANGELOG.md
+git add -A
+git commit --quiet -m start
+git push --quiet origin main
+export DEFAULT_BRANCH=main SAME_BRANCH=true
+
+refuses "a patch from the last release is refused" "merges back into" env FROM=last-release "$tools/cut" patch
+land fix-d apps/web/d.txt "- Fix D." main apps/web/CHANGELOG.md >/dev/null
+PACKAGE=apps/web PACKAGE_NAME=web "$tools/cut" patch >/dev/null
+git fetch --quiet origin
+expect "the package's cut pushes release/web-v1.0.1" git show-ref --quiet --verify refs/remotes/origin/release/web-v1.0.1
+expect "it moves package.json, and only its version" \
+    test "$(git show origin/release/web-v1.0.1:apps/web/package.json)" = "$(printf '{\n  "name": "web",\n  "version": "1.0.1"\n}')"
+expect "its pull request goes into main" test "$(field release/web-v1.0.1 baseRefName)" = main
+
+land fix-e e.txt "- Fix E." main apps/web/CHANGELOG.md >/dev/null
+release=$(merged release/web-v1.0.1 main "Release web-v1.0.1")
+: >"$work/output"
+PUSHED_SHA=$(git rev-parse origin/main) PUSHED_BRANCH=main GITHUB_OUTPUT="$work/output" "$tools/tag" find >/dev/null
+expect "the package's release is found" grep -q -x "tag=web-v1.0.1" "$work/output"
+head=$(sed -n 's/^head=//p' "$work/output")
+TAG=web-v1.0.1 HEAD_SHA="$head" NUMBER="$release" PUSHED_SHA=$(git rev-parse origin/main) "$tools/tag" push >/dev/null
+git fetch --quiet --tags origin
+expect "the tag names what the release reviewed, not what merged after" test "$(git rev-parse 'web-v1.0.1^{commit}')" = "$head"
+expect "nothing merges back" test "$(python3 -c 'import json,sys; print(sum(p["headRefName"] == "main" for p in json.load(open(sys.argv[1]))))' "$FAKE_GH/prs.json")" = 0
+
+echo "All release tests passed."
