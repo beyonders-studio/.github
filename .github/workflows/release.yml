@@ -16,9 +16,10 @@ name: Release
 #       secrets: inherit
 #
 # The release job runs in the caller's `release` environment, which holds the
-# app's key and admits only the default branch. Before the cut, the caller's
+# app's key and admits only the default branch. The caller's
 # .github/actions/release-setup (when it has one) sets up what its
-# scripts/release/prepare needs.
+# scripts/release/prepare needs, which runs at the cut and again after a
+# backport.
 
 on:
   workflow_call:
@@ -153,7 +154,7 @@ jobs:
       - run: mv release-tools "$RUNNER_TEMP/release-tools"
 
       - name: Set up what the repository's prepare needs
-        if: inputs.kind != 'backport' && hashFiles('.github/actions/release-setup/action.yml') != ''
+        if: hashFiles('.github/actions/release-setup/action.yml') != ''
         uses: ./.github/actions/release-setup
 
       - name: Commit as the release app
@@ -189,5 +190,7 @@ jobs:
           SAME_BRANCH: ${{ inputs.same-branch }}
           PULL_REQUESTS: ${{ inputs.pull-requests }}
           INTO: ${{ inputs.into }}
+          PACKAGE: ${{ inputs.package }}
+          PACKAGE_NAME: ${{ inputs.name }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: '"$RUNNER_TEMP/release-tools/release/backport"'

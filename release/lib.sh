@@ -107,6 +107,15 @@ open(path, "w").write(changed)
 PY
 }
 
+# The repository's own release steps (scripts/release/prepare, when it has
+# one) for the version a release branch holds: whatever else moves with it.
+# Run again after a backport, so it must change nothing the second time.
+run_prepare() {
+    [[ -x scripts/release/prepare ]] || return 0
+    RELEASE_VERSION="$1" RELEASE_PACKAGE="$2" RELEASE_NAME="$3" RELEASE_FORCE_NATIVE="${4:-false}" \
+        scripts/release/prepare
+}
+
 # The open pull requests from a release branch: "branch base number" a line.
 open_releases() {
     gh pr list --state open --limit 100 --json headRefName,baseRefName,number | python3 -c '

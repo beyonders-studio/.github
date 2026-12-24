@@ -104,10 +104,7 @@ trap 'git switch --quiet -f "$start" && git branch -D "$branch" >/dev/null' EXIT
 
 write_version "$dir" "$version"
 python3 "$tools/changelog.py" stamp "$changelog" "$version" "$(date -u +%F)"
-if [[ -x scripts/release/prepare ]]; then
-    RELEASE_VERSION="$version" RELEASE_PACKAGE="$package" RELEASE_NAME="$name" RELEASE_BASE="$base" \
-        RELEASE_FORCE_NATIVE="${FORCE_NATIVE:-false}" scripts/release/prepare
-fi
+run_prepare "$version" "$package" "$name" "${FORCE_NATIVE:-false}"
 git add -A
 git commit --quiet --no-verify -m "Release $tag"
 git show --stat --format='%s' HEAD

@@ -10,6 +10,8 @@
 # From the environment:
 #   PULL_REQUESTS   the merged pull requests, by number, in the order to apply
 #   INTO            the open release's branch, release/<tag>
+#   PACKAGE, PACKAGE_NAME
+#                   the package it releases, as cut was given them
 #   DEFAULT_BRANCH  the branch fixes land on
 #   SAME_BRANCH     true when a release merges back into it, false into main
 #   DRY_RUN         true to show the backport and push nothing
@@ -23,6 +25,10 @@ dry_run="${DRY_RUN:-false}"
 [[ "$into" == release/* ]] || die "Name the open release's branch to backport into (release/<tag>), not '$into'."
 tag="${into#release/}"
 version=$(version_of_tag "$tag") || die "$into does not name a release."
+package="${PACKAGE:-}"
+name="${PACKAGE_NAME:-}"
+check_package "$package" "$name"
+[[ "$tag" == "$(tag_for "$name" "$version")" ]] || die "$into is not a release of ${name:-the repository}."
 if [[ "$SAME_BRANCH" == true ]]; then target="$DEFAULT_BRANCH"; else target=main; fi
 
 IFS=', ' read -r -a numbers <<<"${PULL_REQUESTS:-}"
@@ -125,6 +131,13 @@ done
 if [[ ${#picked[@]} -eq 0 ]]; then
     echo "Nothing to backport: $into already holds all of it."
     exit 0
+fi
+# What the release's prepare keeps in step with its version, such as files
+# generated from what a fix changed.
+run_prepare "$version" "$package" "$name"
+git add -A
+if ! git diff --cached --quiet; then
+    git commit --quiet --no-verify -m "Prepare $tag again after the backport"
 fi
 git log --oneline --no-decorate "origin/$into..HEAD"
 git diff --stat "origin/$into..HEAD"

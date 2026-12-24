@@ -125,8 +125,12 @@ cd "$clone"
 echo 0.1.0 >VERSION
 printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- The start.\n' >CHANGELOG.md
 mkdir -p scripts/release
-# shellcheck disable=SC2016 # prepare's own variables
-printf '#!/usr/bin/env bash\necho "$RELEASE_VERSION $RELEASE_FORCE_NATIVE" >prepared.txt\n' >scripts/release/prepare
+cat >scripts/release/prepare <<'EOF'
+#!/usr/bin/env bash
+# Moves with the version and with what a release holds, as generated files do.
+{ echo "$RELEASE_VERSION"; ls ?.txt 2>/dev/null || true; } >prepared.txt
+if [[ "$RELEASE_FORCE_NATIVE" == true ]]; then echo "$RELEASE_VERSION" >native.txt; fi
+EOF
 chmod +x scripts/release/prepare
 git add -A
 git commit --quiet -m start
@@ -146,7 +150,8 @@ FORCE_NATIVE=true "$tools/cut" minor >/dev/null
 git fetch --quiet origin
 expect "the cut pushes release/v0.2.0" git show-ref --quiet --verify refs/remotes/origin/release/v0.2.0
 expect "it moves VERSION" test "$(git show origin/release/v0.2.0:VERSION)" = 0.2.0
-expect "it runs prepare" test "$(git show origin/release/v0.2.0:prepared.txt)" = "0.2.0 true"
+expect "it runs prepare" test "$(git show origin/release/v0.2.0:prepared.txt)" = "$(printf '0.2.0\na.txt')"
+expect "and hands it force-native" test "$(git show origin/release/v0.2.0:native.txt)" = 0.2.0
 expect "it names [Unreleased] for the release" grep -q -F -- "- Fix A." <(changelog_at origin/release/v0.2.0 | section_of 0.2.0)
 expect "its pull request goes into main" test "$(field release/v0.2.0 baseRefName)" = main
 expect "its pull request carries the release label" test "$(field release/v0.2.0 labels)" = release
@@ -157,6 +162,8 @@ land fix-b b.txt "- Fix B." dev >/dev/null
 fix_c=$(land fix-c c.txt "- Fix C." dev)
 refuses "a backport of an unmerged pull request is refused" "is OPEN" \
     env INTO=release/v0.2.0 PULL_REQUESTS="$(field release/v0.2.0 number)" "$tools/backport"
+refuses "a backport naming another package is refused" "is not a release of web" \
+    env INTO=release/v0.2.0 PULL_REQUESTS="$fix_c" PACKAGE=apps/web PACKAGE_NAME=web "$tools/backport"
 refuses "a backport into a release that is not open is refused" "has no open pull request" \
     env INTO=release/v0.1.9 PULL_REQUESTS="$fix_c" "$tools/backport"
 INTO=release/v0.2.0 PULL_REQUESTS="#$fix_c, $fix_a" "$tools/backport" >"$work/said"
@@ -171,6 +178,7 @@ expect "the fix's entry joins the release's notes" grep -q -F -- "- Fix C." <(ch
 expect "and not another fix's" test -z "$(changelog_at "origin/$backport" | grep -F -- "- Fix B.")"
 expect "[Unreleased] stays empty" test -z "$(changelog_at "origin/$backport" | section_of Unreleased | tr -d '[:space:]')"
 expect "its pull request goes into the release" test "$(field "$backport" baseRefName)" = release/v0.2.0
+expect "it runs prepare again" test "$(git show "origin/$backport:prepared.txt")" = "$(printf '0.2.0\na.txt\nc.txt')"
 
 merged "$backport" release/v0.2.0 "Backport to v0.2.0" >/dev/null
 release=$(merged release/v0.2.0 main "Release v0.2.0")
