@@ -1,0 +1,29 @@
+name: Release tools
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Check and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the scripts
+        run: shellcheck -x -P release release/cut release/backport release/tag release/lib.sh release/test/run
+
+      - name: Test the changelog edits
+        run: python3 -m unittest discover -s release/test
+
+      - name: Test a release end to end
+        run: release/test/run

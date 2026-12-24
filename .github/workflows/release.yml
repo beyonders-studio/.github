@@ -1,0 +1,196 @@
+name: Release
+
+# Every repository's Release button calls this, pinned by commit: it cuts a
+# release (release/cut) or brings merged fixes into an open one
+# (release/backport), as the release app, so the pull request it opens gets
+# its CI as one a person opened would. The tag once the release merges is
+# release-tag.yml's.
+#
+#   jobs:
+#     release:
+#       uses: beyonders-studio/.github/.github/workflows/release.yml@<sha>
+#       with:
+#         kind: ${{ inputs.kind }}
+#         same-branch: false
+#         ...
+#       secrets: inherit
+#
+# The release job runs in the caller's `release` environment, which holds the
+# app's key and admits only the default branch. The caller's
+# .github/actions/release-setup (when it has one) sets up what its
+# scripts/release/prepare needs, which runs at the cut and again after a
+# backport.
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: patch, minor, major or backport
+        type: string
+        required: true
+      same-branch:
+        description: Whether a release merges back into the branch it was cut from; otherwise into main
+        type: boolean
+        required: true
+      from:
+        description: A patch's start, default-branch or last-release (main, with only what is backported)
+        type: string
+        default: default-branch
+      package:
+        description: The package's folder, for a repository that releases several
+        type: string
+        default: ""
+      name:
+        description: What the package's tags are called, <name>-v<version>
+        type: string
+        default: ""
+      pull-requests:
+        description: A backport's merged pull requests, by number
+        type: string
+        default: ""
+      into:
+        description: The open release a backport goes into, release/<tag>
+        type: string
+        default: ""
+      force-native:
+        description: Handed to the repository's prepare
+        type: boolean
+        default: false
+      dry-run:
+        description: Show what would happen, and push nothing
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  options:
+    # Before anyone is asked to approve, and with no key: who may release,
+    # and a combination the scripts would refuse.
+    name: Check the options
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check the options
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          KIND: ${{ inputs.kind }}
+          FROM: ${{ inputs.from }}
+          SAME_BRANCH: ${{ inputs.same-branch }}
+          PULL_REQUESTS: ${{ inputs.pull-requests }}
+          INTO: ${{ inputs.into }}
+          FORCE_NATIVE: ${{ inputs.force-native }}
+        run: |
+          # The code owners, who alone release in every repository.
+          case "${ACTOR,,}" in
+            jordandrako | leejmorel) ;;
+            *) echo "::error::Only a code owner releases, and $ACTOR is not one."; exit 1 ;;
+          esac
+          case "$KIND" in
+            patch | minor | major)
+              if [[ "$FROM" == last-release && ( "$KIND" != patch || "$SAME_BRANCH" == true ) ]]; then
+                echo "::error::Only a patch in a repository releasing into main is cut from the last release."; exit 1
+              fi
+              ;;
+            backport)
+              if [[ -z "$PULL_REQUESTS" || -z "$INTO" ]]; then
+                echo "::error::A backport needs its pull requests and the release it goes into."; exit 1
+              fi
+              if [[ "$FORCE_NATIVE" == true ]]; then
+                echo "::error::force-native is for a cut; a backport moves no version."; exit 1
+              fi
+              ;;
+            *) echo "::error::'$KIND' is not patch, minor, major or backport."; exit 1 ;;
+          esac
+
+  release:
+    name: ${{ inputs.kind }}${{ inputs.dry-run && ' (dry run)' || '' }}
+    needs: options
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    concurrency:
+      group: shared-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      # The scripts commit; a hook a package install sets up has nothing to add.
+      HUSKY: "0"
+    steps:
+      - name: Get the release app's token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Push a branch and open its pull request, and read the checks on
+          # the commit a release is cut from. A branch cut from the default
+          # branch can carry workflow changes main lacks, and GitHub refuses
+          # an app's push of one without the workflows grant.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+          permission-checks: read
+          permission-statuses: read
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+
+      # The scripts at the commit the caller pinned, kept out of its checkout,
+      # which a cut needs clean.
+      - name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-tools
+          sparse-checkout: release
+          persist-credentials: false
+      - run: mv release-tools "$RUNNER_TEMP/release-tools"
+
+      - name: Set up what the repository's prepare needs
+        if: hashFiles('.github/actions/release-setup/action.yml') != ''
+        uses: ./.github/actions/release-setup
+
+      - name: Commit as the release app
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          id=$(gh api "users/${SLUG}[bot]" --jq .id)
+          git config --global user.name "${SLUG}[bot]"
+          git config --global user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
+
+      - name: Cut the release
+        if: inputs.kind != 'backport'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          KIND: ${{ inputs.kind }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SAME_BRANCH: ${{ inputs.same-branch }}
+          FROM: ${{ inputs.from }}
+          PACKAGE: ${{ inputs.package }}
+          PACKAGE_NAME: ${{ inputs.name }}
+          FORCE_NATIVE: ${{ inputs.force-native }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: '"$RUNNER_TEMP/release-tools/release/cut" "$KIND"'
+
+      - name: Backport
+        if: inputs.kind == 'backport'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SAME_BRANCH: ${{ inputs.same-branch }}
+          PULL_REQUESTS: ${{ inputs.pull-requests }}
+          INTO: ${{ inputs.into }}
+          PACKAGE: ${{ inputs.package }}
+          PACKAGE_NAME: ${{ inputs.name }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: '"$RUNNER_TEMP/release-tools/release/backport"'

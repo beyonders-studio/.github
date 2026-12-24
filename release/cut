@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Cuts a release of the repository, or of one package in it: a branch,
+# release/<tag>, that moves the version, names the changelog's [Unreleased]
+# section for it and runs the repository's scripts/release/prepare; then the
+# pull request that releases it. Once that merges, the tag job tags it.
+#
+# Usage: cut patch|minor|major
+#
+# From the environment:
+#   DEFAULT_BRANCH  the branch fixes land on, which releases are cut from
+#   SAME_BRANCH     true when a release merges back into it, false into main
+#   FROM            default-branch, or last-release: a patch cut from main,
+#                   which ships only the fixes backported into it
+#   PACKAGE, PACKAGE_NAME
+#                   a package's folder (its version and changelog) and what
+#                   its tags are called; both empty for the repository
+#   FORCE_NATIVE    handed to prepare, for a repository with a native app
+#   DRY_RUN         true to show the release and push nothing
+#
+# The shared release workflow runs it as the release app. Run by hand it
+# needs a clean checkout, gh signed in, and whatever prepare needs.
+set -euo pipefail
+tools=$(cd "$(dirname "$0")" && pwd)
+. "$tools/lib.sh"
+
+kind="${1:-}"
+case "$kind" in
+    patch | minor | major) ;;
+    *) die "Usage: cut patch|minor|major" ;;
+esac
+: "${DEFAULT_BRANCH:?}" "${SAME_BRANCH:?}"
+from="${FROM:-default-branch}"
+package="${PACKAGE:-}"
+name="${PACKAGE_NAME:-}"
+dry_run="${DRY_RUN:-false}"
+check_package "$package" "$name"
+
+case "$from" in
+    default-branch) base="origin/$DEFAULT_BRANCH" ;;
+    last-release)
+        [[ "$kind" == patch ]] || die "Only a patch is cut from the last release."
+        [[ "$SAME_BRANCH" == false ]] || die "Every release here is cut from $DEFAULT_BRANCH, which it merges back into."
+        base=origin/main
+        ;;
+    *) die "FROM is '$from', not default-branch or last-release." ;;
+esac
+if [[ "$SAME_BRANCH" == true ]]; then target="$DEFAULT_BRANCH"; else target=main; fi
+dir="${package:-.}"
+changelog=$(in_package "$dir" CHANGELOG.md)
+
+cd "$(git rev-parse --show-toplevel)"
+[[ -z "$(git status --porcelain)" ]] || die "The checkout has changes: commit or stash them first."
+git fetch --quiet --prune --tags origin
+
+git cat-file -e "$base:$changelog" 2>/dev/null || die "$changelog is missing on ${base#origin/}."
+current=$(read_version "$base" "$dir")
+version=$(next_version "$current" "$kind")
+tag=$(tag_for "$name" "$version")
+branch="release/$tag"
+
+if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+    die "$tag is already released."
+fi
+while read -r head _ number; do
+    # The version on the default branch moves only once a release merges, so
+    # a second release cut beside an open one would reuse its version.
+    case "$head" in
+        "release/$(tag_for "$name" "")"*) die "$head (#$number) is still open: merge or close it, or backport into it." ;;
+    esac
+done < <(open_releases)
+
+notes=$(git show "$base:$changelog" | python3 "$tools/changelog.py" notes -)
+if [[ "$from" == default-branch ]] && ! grep -q '^- ' <<<"$notes"; then
+    die "$changelog has no entry under [Unreleased] to release."
+fi
+check_ci "$(git rev-parse "$base")"
+
+previous=$(git describe --tags --abbrev=0 --match "$(tag_for "$name" "")*" "$base" 2>/dev/null || true)
+echo "${name:-${GITHUB_REPOSITORY:-this repository}} $current → $version, cut from ${base#origin/} at $(git rev-parse --short "$base"), on $branch, into $target."
+if [[ "$from" == last-release ]]; then
+    echo "It ships only what is backported into it."
+elif [[ -n "$previous" ]]; then
+    echo ""
+    echo "Since $previous:"
+    git log --oneline --no-decorate -30 "$previous..$base" -- "$dir"
+fi
+echo ""
+echo "$notes"
+echo ""
+
+if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+    # Left by a release whose pull request closed without merging.
+    if [[ "$dry_run" == true ]]; then
+        warn "$branch is on origin from a release that never merged; the release deletes it."
+    else
+        warn "$branch is on origin from a release that never merged; deleting it."
+        git push --quiet origin --delete "$branch"
+    fi
+fi
+
+start=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)
+git switch --quiet -c "$branch" "$base"
+trap 'git switch --quiet -f "$start" && git branch -D "$branch" >/dev/null' EXIT
+
+write_version "$dir" "$version"
+python3 "$tools/changelog.py" stamp "$changelog" "$version" "$(date -u +%F)"
+run_prepare "$version" "$package" "$name" "${FORCE_NATIVE:-false}"
+git add -A
+git commit --quiet --no-verify -m "Release $tag"
+git show --stat --format='%s' HEAD
+
+if [[ "$dry_run" == true ]]; then
+    echo ""
+    echo "Dry run: nothing was pushed."
+    exit 0
+fi
+
+git push --quiet -u origin "$branch"
+labels=()
+if has_label release; then labels=(--label release); fi
+section=$(python3 "$tools/changelog.py" section "$changelog" "$version" "${GITHUB_REPOSITORY:?}" "$(git rev-parse HEAD)")
+body="Releases ${name:-$GITHUB_REPOSITORY} $version (it was $current), cut from \`${base#origin/}\` at $(git rev-parse --short "$base"). Once this merges, the release is tagged \`$tag\`, which publishes it."
+if [[ "$from" == last-release ]]; then
+    body+="
+
+It holds nothing yet: backport the fixes it ships into \`$branch\` with Actions → Release → backport."
+fi
+body+="
+
+$section"
+if ! url=$(gh pr create --base "$target" --head "$branch" --title "Release $tag" "${labels[@]}" --body "$body"); then
+    # Gone from origin, so cutting the release again is not refused.
+    git push --quiet origin --delete "$branch" || true
+    die "The pull request did not open, so $branch is deleted from origin."
+fi
+echo "$url"
+# A same-branch release merges as a merge commit, so its tag names the commit
+# the release reviewed (release/tag), and auto-merge is what picks that
+# method: once it is approved and its checks pass, it merges and is released.
+if [[ "$SAME_BRANCH" == true ]] && ! gh pr merge "$url" --auto --merge; then
+    warn "Auto-merge did not turn on for $url (Settings → General → Allow auto-merge). Merge it with a merge commit."
+fi

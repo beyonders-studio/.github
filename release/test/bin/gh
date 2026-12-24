@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""A stand-in for gh, with only what the release scripts call.
+
+Pull requests are in $FAKE_GH/prs.json, labels in $FAKE_GH/labels.json, and
+the repository is the bare one at $FAKE_ORIGIN.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+state = os.environ["FAKE_GH"]
+origin = os.environ["FAKE_ORIGIN"]
+repo = os.environ.get("GH_REPO", "o/r")
+
+
+def load(name, default):
+    path = os.path.join(state, name)
+    return json.load(open(path)) if os.path.exists(path) else default
+
+
+def save(name, value):
+    json.dump(value, open(os.path.join(state, name), "w"), indent=1)
+
+
+def git(*args, check=True):
+    done = subprocess.run(["git", "-C", origin, *args], capture_output=True, text=True)
+    if check and done.returncode:
+        sys.exit(done.stderr)
+    return done
+
+
+def flags(args):
+    """--name value pairs, -f key=value fields, and the rest."""
+    named, fields, rest, i = {}, {}, [], 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "-f":
+            key, _, value = args[i + 1].partition("=")
+            fields[key] = value
+            i += 2
+        elif arg in ("--silent",):
+            named[arg] = True
+            i += 1
+        elif arg.startswith("-"):
+            named[arg] = args[i + 1]
+            i += 2
+        else:
+            rest.append(arg)
+            i += 1
+    return named, fields, rest
+
+
+def out(value, jq=None):
+    if jq == ".[0].url // empty":
+        value = value[0]["url"] if value else None
+    elif jq:
+        value = value[jq.lstrip(".")]
+    if value is None:
+        return
+    print(value if isinstance(value, (str, int)) else json.dumps(value))
+
+
+def rest_shape(pr):
+    return {
+        "number": pr["number"],
+        "merged_at": "2026-12-23T00:00:00Z" if pr["state"] == "MERGED" else None,
+        "merge_commit_sha": pr.get("mergeCommit"),
+        "base": {"ref": pr["baseRefName"], "repo": {"full_name": repo}},
+        "head": {"ref": pr["headRefName"], "sha": pr.get("headSha"), "repo": {"full_name": pr.get("headRepo", repo)}},
+    }
+
+
+def resolve(ref):
+    return git("rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False).stdout.strip()
+
+
+def api(args):
+    named, fields, rest = flags(args)
+    method = named.get("-X", "GET")
+    path = rest[0].replace("{owner}/{repo}", repo).removeprefix(f"repos/{repo}/")
+    jq = named.get("--jq")
+    parts = path.split("?")[0].split("/")
+    if parts[0] == "commits" and parts[2] == "status":
+        return out({"state": "success"}, jq)
+    if parts[0] == "commits" and parts[2] == "check-runs":
+        return out({"check_runs": []}, jq)
+    if parts[0] == "commits" and parts[2] == "pulls":
+        return out([rest_shape(pr) for pr in load("prs.json", []) if pr.get("mergeCommit") == parts[1]], jq)
+    if parts[0] == "compare":
+        base, head = parts[1].split("...")
+        base, head = resolve(base), resolve(head)
+        ahead = int(git("rev-list", "--count", f"{base}..{head}").stdout)
+        behind = int(git("rev-list", "--count", f"{head}..{base}").stdout)
+        status = "identical" if not ahead and not behind else "ahead" if not behind else "behind" if not ahead else "diverged"
+        return out({"status": status, "ahead_by": ahead}, jq)
+    if path.startswith("git/ref/"):
+        ref = "refs/" + path.removeprefix("git/ref/")
+        sha = git("rev-parse", "--verify", "--quiet", ref, check=False).stdout.strip()
+        if not sha:
+            sys.exit(1)
+        kind = git("cat-file", "-t", sha).stdout.strip()
+        if not named.get("--silent"):
+            out({"ref": ref, "object": {"type": kind, "sha": sha}}, jq)
+        return
+    if path.startswith("git/tags/"):
+        return out({"object": {"sha": resolve(path.removeprefix("git/tags/"))}}, jq)
+    if path == "git/tags" and method == "POST":
+        # Made into a real tag when its ref is created.
+        pending = load("tags.json", {})
+        pending["pending-" + fields["tag"]] = fields
+        save("tags.json", pending)
+        return out({"sha": "pending-" + fields["tag"]}, jq)
+    if path == "git/refs" and method == "POST":
+        tag = load("tags.json", {})[fields["sha"]]
+        git("tag", "-a", tag["tag"], "-m", tag["message"], tag["object"])
+        return
+    if path.startswith("git/refs/heads/") and method == "DELETE":
+        git("update-ref", "-d", "refs/heads/" + path.removeprefix("git/refs/heads/"))
+        return
+    sys.exit(f"fake gh: no api {method} {path}")
+
+
+def pr(args):
+    command, rest = args[0], args[1:]
+    named, _, positional = flags(rest)
+    prs = load("prs.json", [])
+    if command == "list":
+        found = [
+            p | {"url": f"https://github.com/{repo}/pull/{p['number']}"}
+            for p in prs
+            if p["state"] == named.get("--state", "OPEN").upper()
+            and named.get("--head", p["headRefName"]) == p["headRefName"]
+            and named.get("--base", p["baseRefName"]) == p["baseRefName"]
+        ]
+        return out(found, named.get("--jq"))
+    if command == "view":
+        found = next(p for p in prs if p["number"] == int(positional[0]))
+        return out({"state": found["state"], "baseRefName": found["baseRefName"], "title": found["title"],
+                    "mergeCommit": {"oid": found["mergeCommit"]} if found.get("mergeCommit") else None})
+    if command == "create":
+        number = max([p["number"] for p in prs], default=0) + 1
+        prs.append({"number": number, "state": "OPEN", "headRefName": named["--head"], "baseRefName": named["--base"],
+                    "title": named["--title"], "body": named["--body"], "labels": [named["--label"]] if "--label" in named else []})
+        save("prs.json", prs)
+        return print(f"https://github.com/{repo}/pull/{number}")
+    if command == "merge" and "--auto" in rest and "--merge" in rest:
+        number = int(positional[0].rsplit("/", 1)[-1])
+        next(p for p in prs if p["number"] == number)["autoMerge"] = "MERGE"
+        return save("prs.json", prs)
+    sys.exit(f"fake gh: no pr {command}")
+
+
+def main(args):
+    if args[0] == "api":
+        return api(args[1:])
+    if args[0] == "pr":
+        return pr(args[1:])
+    if args[:2] == ["label", "list"]:
+        return out([{"name": name} for name in load("labels.json", [])])
+    sys.exit(f"fake gh: no {' '.join(args)}")
+
+
+main(sys.argv[1:])

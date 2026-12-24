@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Brings merged pull requests into an open release: cherry-picks each one's
+# merge commit onto backport/<tag>-<sha>, cut from the release branch, and
+# opens a pull request into the release branch. A changelog entry the fix
+# added goes under the release's own section. Nothing reaches a release this
+# way that didn't first merge into the default branch.
+#
+# Usage: backport
+#
+# From the environment:
+#   PULL_REQUESTS   the merged pull requests, by number, in the order to apply
+#   INTO            the open release's branch, release/<tag>
+#   PACKAGE, PACKAGE_NAME
+#                   the package it releases, as cut was given them
+#   DEFAULT_BRANCH  the branch fixes land on
+#   SAME_BRANCH     true when a release merges back into it, false into main
+#   DRY_RUN         true to show the backport and push nothing
+set -euo pipefail
+tools=$(cd "$(dirname "$0")" && pwd)
+. "$tools/lib.sh"
+
+: "${DEFAULT_BRANCH:?}" "${SAME_BRANCH:?}"
+into="${INTO:-}"
+dry_run="${DRY_RUN:-false}"
+[[ "$into" == release/* ]] || die "Name the open release's branch to backport into (release/<tag>), not '$into'."
+tag="${into#release/}"
+version=$(version_of_tag "$tag") || die "$into does not name a release."
+package="${PACKAGE:-}"
+name="${PACKAGE_NAME:-}"
+check_package "$package" "$name"
+[[ "$tag" == "$(tag_for "$name" "$version")" ]] || die "$into is not a release of ${name:-the repository}."
+if [[ "$SAME_BRANCH" == true ]]; then target="$DEFAULT_BRANCH"; else target=main; fi
+
+IFS=', ' read -r -a numbers <<<"${PULL_REQUESTS:-}"
+[[ ${#numbers[@]} -gt 0 ]] || die "Name the merged pull requests to backport."
+for i in "${!numbers[@]}"; do
+    numbers[i]="${numbers[$i]#\#}"
+    is_number "${numbers[$i]}" || die "'${numbers[$i]}' is not a pull request number."
+done
+
+cd "$(git rev-parse --show-toplevel)"
+[[ -z "$(git status --porcelain)" ]] || die "The checkout has changes: commit or stash them first."
+git fetch --quiet --prune origin
+
+release=""
+while read -r head base number; do
+    [[ "$head" == "$into" ]] || continue
+    [[ "$base" == "$target" ]] || die "$into's pull request #$number merges into $base, not $target."
+    release="$number"
+done < <(open_releases)
+[[ -n "$release" ]] || die "$into has no open pull request: only an open release takes a backport."
+
+shas=()
+titles=()
+for number in "${numbers[@]}"; do
+    read -r state base sha title < <(gh pr view "$number" --json state,baseRefName,mergeCommit,title | python3 -c '
+import json, sys
+pr = json.load(sys.stdin)
+print(pr["state"], pr["baseRefName"], (pr.get("mergeCommit") or {}).get("oid") or "-", pr["title"])
+')
+    [[ "$state" == MERGED ]] || die "#$number is $state: only a merged pull request is backported."
+    [[ "$base" == "$DEFAULT_BRANCH" ]] || die "#$number merged into $base: a backport takes only what merged into $DEFAULT_BRANCH."
+    git merge-base --is-ancestor "$sha" "origin/$DEFAULT_BRANCH" \
+        || die "#$number's merge commit is not on $DEFAULT_BRANCH."
+    shas+=("$sha")
+    titles+=("$title")
+done
+
+branch="backport/$tag-$(git rev-parse --short "${shas[0]}")"
+if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+    die "$branch is already on origin: merge or close its pull request first."
+fi
+
+# The changelogs this release stamped, which hold its own section.
+mapfile -t released < <(git grep -l -F -e "## [$version]" "origin/$into" -- '*CHANGELOG.md' | sed "s|^origin/$into:||")
+
+start=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)
+git switch --quiet -c "$branch" "origin/$into"
+trap 'git cherry-pick --abort 2>/dev/null || true; git switch --quiet -f "$start" && git branch -D "$branch" >/dev/null' EXIT
+
+picked=()
+for i in "${!shas[@]}"; do
+    sha="${shas[$i]}"
+    number="${numbers[$i]}"
+    args=(-x)
+    # A pull request merged with a merge commit is replayed onto its first parent.
+    if [[ $(git rev-list --no-walk --count --merges "$sha") -eq 1 ]]; then args+=(-m 1); fi
+    if ! git cherry-pick "${args[@]}" "$sha" >/dev/null 2>&1; then
+        mapfile -t conflicted < <(git diff --name-only --diff-filter=U)
+        if [[ ${#conflicted[@]} -eq 0 ]]; then
+            git cherry-pick --skip
+            echo "#$number is already in $into."
+            continue
+        fi
+        for file in "${conflicted[@]}"; do
+            [[ "$(basename "$file")" == CHANGELOG.md ]] \
+                || die "#$number conflicts with $into in ${conflicted[*]}: backport what it depends on first, or by hand."
+        done
+        # A changelog conflicts when the default branch has notes the release
+        # doesn't: the release keeps its own, and gains this fix's entries.
+        for file in "${conflicted[@]}"; do
+            git checkout --ours -- "$file"
+            python3 "$tools/changelog.py" port "$file" "$sha"
+            git add "$file"
+            echo "#$number: kept $into's $file and added its entries."
+        done
+        if git diff --cached --quiet; then
+            git cherry-pick --skip
+            echo "#$number is already in $into."
+            continue
+        fi
+        GIT_EDITOR=true git cherry-pick --continue >/dev/null
+    fi
+    for file in "${released[@]}"; do
+        python3 "$tools/changelog.py" fold "$file" "$version"
+        git add "$file"
+    done
+    # A pick that only put back an entry the release already lists is empty
+    # once folded.
+    if git diff --cached --quiet HEAD~1; then
+        git reset --quiet --hard HEAD~1
+        echo "#$number is already in $into."
+        continue
+    fi
+    if ! git diff --cached --quiet; then
+        git commit --quiet --amend --no-edit --no-verify
+    fi
+    picked+=("- #$number ${titles[$i]}")
+done
+
+if [[ ${#picked[@]} -eq 0 ]]; then
+    echo "Nothing to backport: $into already holds all of it."
+    exit 0
+fi
+# What the release's prepare keeps in step with its version, such as files
+# generated from what a fix changed.
+run_prepare "$version" "$package" "$name"
+git add -A
+if ! git diff --cached --quiet; then
+    git commit --quiet --no-verify -m "Prepare $tag again after the backport"
+fi
+git log --oneline --no-decorate "origin/$into..HEAD"
+git diff --stat "origin/$into..HEAD"
+
+if [[ "$dry_run" == true ]]; then
+    echo ""
+    echo "Dry run: nothing was pushed."
+    exit 0
+fi
+
+git push --quiet -u origin "$branch"
+list=$(printf '%s\n' "${picked[@]}")
+body="Backports into \`$into\`, the release in #$release:
+
+$list
+
+Merging it updates the release branch, so #$release ships these too."
+if ! url=$(gh pr create --base "$into" --head "$branch" --title "Backport to $tag" --body "$body"); then
+    git push --quiet origin --delete "$branch" || true
+    die "The pull request did not open, so $branch is deleted from origin."
+fi
+echo "$url"

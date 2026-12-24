@@ -1,0 +1,110 @@
+name: Tag a release
+
+# Every repository's tag-release.yml calls this, pinned by commit, on a push
+# to the branch its releases merge into (main, or the default branch when a
+# release merges back into it):
+#
+#   on:
+#     push:
+#       branches: [main]
+#   jobs:
+#     tag:
+#       uses: beyonders-studio/.github/.github/workflows/release-tag.yml@<sha>
+#       with:
+#         same-branch: false
+#       permissions:
+#         contents: read
+#         pull-requests: read
+#       secrets: inherit
+#
+# The find job, with no key, sees whether the push merged a release. Only
+# then does the tag job, in the caller's `release-app` environment, tag it as
+# the release app, whose tag starts the repository's publishing (one the
+# workflow's own token pushed would start nothing).
+
+on:
+  workflow_call:
+    inputs:
+      same-branch:
+        description: Whether a release merges back into the branch it was cut from; otherwise into main
+        type: boolean
+        required: true
+
+permissions: {}
+
+jobs:
+  find:
+    name: Find the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      head: ${{ steps.find.outputs.head }}
+      number: ${{ steps.find.outputs.number }}
+    steps:
+      - name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: release
+          persist-credentials: false
+
+      - name: Find the release this push merged
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUSHED_SHA: ${{ github.sha }}
+          PUSHED_BRANCH: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SAME_BRANCH: ${{ inputs.same-branch }}
+        run: release/tag find
+
+  tag:
+    name: Tag ${{ needs.find.outputs.tag }}
+    needs: find
+    if: needs.find.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release-app
+    concurrency:
+      group: shared-release-tag
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Get the release app's token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Create the tag, delete the release branch (the rulesets let only
+          # the app do either) and open the pull request merging main back.
+          # The tag names a commit already pushed, so it needs no workflows grant.
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: release
+          persist-credentials: false
+
+      - name: Tag the release
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.find.outputs.tag }}
+          HEAD_SHA: ${{ needs.find.outputs.head }}
+          NUMBER: ${{ needs.find.outputs.number }}
+          PUSHED_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SAME_BRANCH: ${{ inputs.same-branch }}
+        run: release/tag push
