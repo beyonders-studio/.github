@@ -15,9 +15,9 @@ name: Release
 #         ...
 #       secrets: inherit
 #
-# The release job runs in the caller's `release` environment, which holds the
-# app's key and admits only the default branch. The caller's
-# .github/actions/release-setup (when it has one) sets up what its
+# The release job runs in the caller's `release` environment, which admits
+# only the default branch; the app's key is the organization's secret. The
+# caller's .github/actions/release-setup (when it has one) sets up what its
 # scripts/release/prepare needs, which runs at the cut and again after a
 # backport.
 
